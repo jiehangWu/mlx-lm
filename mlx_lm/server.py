@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import copy
 import gc
 import hashlib
 import io
@@ -9,6 +10,7 @@ import json
 import logging
 import pickle
 import platform
+import signal
 import socket
 import time
 import uuid
@@ -45,7 +47,12 @@ from .generate import (
     TextStateMachine,
     stream_generate,
 )
-from .models.cache import LRUPromptCache, make_prompt_cache
+from .models.cache import (
+    LRUPromptCache,
+    can_trim_prompt_cache,
+    make_prompt_cache,
+    trim_prompt_cache,
+)
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
@@ -413,7 +420,10 @@ class ModelProvider:
         # Build the tokenizer config for later use in load
         self._tokenizer_config = {"trust_remote_code": cli_args.trust_remote_code}
         if cli_args.chat_template:
-            self._tokenizer_config["chat_template"] = cli_args.chat_template
+            tpl_path = Path(cli_args.chat_template)
+            self._tokenizer_config["chat_template"] = (
+                tpl_path.read_text() if tpl_path.is_file() else cli_args.chat_template
+            )
 
     def reset(self) -> None:
         self.model_key = None
@@ -560,6 +570,22 @@ class ResponseGenerator:
         except Exception as e:
             logging.exception(f"mlx_lm.server generation thread died: {e}")
             self._generation_failed = True
+        finally:
+            self._cleanup()
+
+    def _cleanup(self):
+        # Always free KV-cache tensors, model weights, and Metal allocator pool
+        # on the generation thread (both on graceful shutdown and on crash).
+        freed_gb = 0.0
+        if getattr(self, "prompt_cache", None) is not None:
+            freed_gb = self.prompt_cache.nbytes / 1e9
+            self.prompt_cache.trim_to(n_sequences=0)
+        self.model_provider.reset()
+        gc.collect()
+        mx.clear_cache()
+        logging.info(
+            f"Graceful cleanup complete (cleared {freed_gb:.2f} GB KV cache + Metal cache)."
+        )
 
     def generation_available(self):
         return self._generation_thread.is_alive() and not self._generation_failed
@@ -714,9 +740,9 @@ class ResponseGenerator:
                 initial_state = "reasoning"
         initial_state = tokenizer.response_initial_state or initial_state
 
-        # It is not a user message, or it has images (served sequentially), so
-        # no segmentation needed.
-        if messages[-1]["role"] != "user" or vision is not None:
+        # It is not a user/tool message, or it has images (served sequentially),
+        # so no segmentation needed.
+        if messages[-1]["role"] not in ("user", "tool") or vision is not None:
             return prompt, [prompt], ["assistant"], initial_state, vision
 
         segments = []
@@ -744,12 +770,26 @@ class ResponseGenerator:
                 segments.append(prompt[:sys_end])
                 segment_types.append("system")
 
-        # Find a tail segment that contains thinking tokens (small up to 11
-        # tokens)
+        # Find the boundary before the generation prompt (e.g. before
+        # `<|im_start|>assistant\n<think>...`). Saving a checkpoint here lets
+        # non-trimmable hybrid caches reuse the full conversation prefix for BOTH
+        # normal Turn 2 continuations AND appended user messages (like compaction).
         tail_start = len(prompt)
+        no_gen_prompt = tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=False,
+            **template_kwargs,
+        )
+        cp = 0
+        for a, b in zip(no_gen_prompt, prompt):
+            if a != b:
+                break
+            cp += 1
+        if 0 < cp < tail_start:
+            tail_start = cp
         if tokenizer.has_thinking:
-            think_start = tokenizer.rfind_think_start(prompt, start=tail_start - 11)
-            if think_start >= 0:
+            think_start = tokenizer.rfind_think_start(prompt, start=len(prompt) - 11)
+            if 0 < think_start < tail_start:
                 tail_start = think_start
 
         # Finalize the segments and return
@@ -765,9 +805,20 @@ class ResponseGenerator:
 
         return prompt, segments, segment_types, initial_state, None
 
+    def _thinking_enabled(self, tokenizer, args, initial_state: str) -> bool:
+        if not tokenizer.has_thinking:
+            return False
+        if initial_state == "reasoning":
+            return True
+        chat_template_args = self.model_provider.cli_args.chat_template_args
+        if args.chat_template_kwargs:
+            chat_template_args = {**chat_template_args, **args.chat_template_kwargs}
+        return bool(chat_template_args.get("enable_thinking", True))
+
     def _is_batchable(self, args):
         return (
             self.model_provider.is_batchable
+            and not getattr(self.cli_args, "no_batching", False)
             and args.seed is None
             and self.cli_args.kv_bits is None
         )
@@ -834,7 +885,13 @@ class ResponseGenerator:
                         continue
 
                     stop_sm = TextStateMachine.from_stop_words(args.stop_words)
-                    text_sm = TextStateMachine.from_tokenizer(current_tokenizer)
+                    text_sm = TextStateMachine.from_tokenizer(
+                        current_tokenizer,
+                        thinking=self._thinking_enabled(
+                            current_tokenizer, args, initial_state
+                        ),
+                        allow_think_start=(initial_state != "reasoning"),
+                    )
 
                     self._log_cache_stats()
                     cache, rest = self.prompt_cache.fetch_nearest_cache(
@@ -1043,11 +1100,8 @@ class ResponseGenerator:
                         # generation
                         batch_results.pop(uid, None)
 
-        # Make sure the model and prompt cache are destroyed in the generation
-        # thread under same stream.
-        self.model_provider.reset()
-        del self.prompt_cache
-        gc.collect()
+        if batch_generator is not None:
+            batch_generator.close()
 
     def _serve_single(self, request, stream):
         rqueue, request, args = request
@@ -1063,11 +1117,15 @@ class ResponseGenerator:
             draft_model = self.model_provider.draft_model
 
             # Prepare the prompt and state machine
-            prompt, _, _, initial_state, vision = self._tokenize(
+            prompt, segments, segment_types, initial_state, vision = self._tokenize(
                 tokenizer, request, args
             )
             stop_sm = TextStateMachine.from_stop_words(args.stop_words)
-            text_sm = TextStateMachine.from_tokenizer(tokenizer)
+            text_sm = TextStateMachine.from_tokenizer(
+                tokenizer,
+                thinking=self._thinking_enabled(tokenizer, args, initial_state),
+                allow_think_start=(initial_state != "reasoning"),
+            )
 
             # Start the generation context
             ctx = GenerationContext(
@@ -1096,10 +1154,34 @@ class ResponseGenerator:
             )
             ctx.prompt_cache_count = len(prompt) - len(rest)
             rest = prompt[ctx.prompt_cache_count :]
+            if cache is not None and len(rest) == 0 and len(prompt) > 0:
+                trim_prompt_cache(cache, 1)
+                ctx.prompt_cache_count = max(0, ctx.prompt_cache_count - 1)
+                rest = prompt[ctx.prompt_cache_count :]
+
+            draft_prompt = None
+            draft_max_kv = getattr(self.cli_args, "draft_max_kv", 0) or 0
             if cache is None:
                 cache = make_prompt_cache(self.model_provider.model)
-                if self.model_provider.draft_model is not None:
-                    cache += make_prompt_cache(self.model_provider.draft_model)
+                if draft_model is not None:
+                    cache += make_prompt_cache(draft_model)
+                    if draft_max_kv > 0 and len(prompt) > draft_max_kv:
+                        draft_window = max(64, draft_max_kv // 2)
+                        draft_prompt = prompt[-draft_window:]
+            elif draft_model is not None and draft_max_kv > 0:
+                n_model_layers = len(model.layers)
+                draft_cache = cache[n_model_layers:]
+                draft_offset = (
+                    draft_cache[0].offset
+                    if (draft_cache and hasattr(draft_cache[0], "offset"))
+                    else 0
+                )
+                # Keep the draft KV cache bounded so long-context drafting stays fast
+                # (the target model always keeps 100% lossless full-context FP16 KV).
+                if draft_offset == 0 or (draft_offset + len(rest)) > draft_max_kv:
+                    cache[n_model_layers:] = make_prompt_cache(draft_model)
+                    draft_window = max(64, draft_max_kv // 2)
+                    draft_prompt = prompt[-draft_window:] if len(prompt) > draft_window else prompt
 
             # The images after the cached tokens.
             input_embeddings = None
@@ -1112,8 +1194,56 @@ class ResponseGenerator:
                     # The prefill runs on another stream: compute the vision rows first.
                     mx.eval(input_embeddings)
 
+            # For hybrid / non-trimmable caches (e.g. Qwen3.5 ArraysCache), save
+            # segment checkpoints (system, user/tool before <think>) so Turn 2+
+            # gets exact prefix hits even when chat templates strip <think> blocks.
+            if (
+                vision is None
+                and draft_prompt is None
+                and len(segments) > 1
+                and not can_trim_prompt_cache(cache)
+            ):
+                n_model_layers = len(model.layers)
+                model_c = cache[:n_model_layers]
+                draft_c = cache[n_model_layers:] if draft_model is not None else None
+                pos = ctx.prompt_cache_count
+                seg_end = 0
+                with mx.stream(stream):
+                    for seg, seg_type in zip(segments[:-1], segment_types[:-1]):
+                        seg_end += len(seg)
+                        if seg_end <= pos:
+                            continue
+                        chunk_tokens = mx.array(prompt[pos:seg_end], dtype=mx.uint32)
+                        while chunk_tokens.size > 0:
+                            step = min(
+                                self.cli_args.prefill_step_size, chunk_tokens.size
+                            )
+                            part = chunk_tokens[:step][None]
+                            model(part, cache=model_c)
+                            mx.eval([c.state for c in model_c])
+                            if draft_c is not None:
+                                draft_model(part, cache=draft_c)
+                                mx.eval([c.state for c in draft_c])
+                            chunk_tokens = chunk_tokens[step:]
+                            mx.clear_cache()
+                        pos = seg_end
+                        progress(
+                            pos - ctx.prompt_cache_count,
+                            len(prompt) - ctx.prompt_cache_count,
+                        )
+                        self.prompt_cache.insert_cache(
+                            self.model_provider.model_key,
+                            prompt[:seg_end],
+                            copy.deepcopy(cache),
+                            cache_type=seg_type,
+                        )
+                rest = prompt[pos:]
+
             # Process the prompt and generate tokens
             stop_reader = stop_sm.reader()
+            n_gen_tokens = 0
+            n_draft_accepted = 0
+            last_gen_tps = 0.0
             for gen in stream_generate(
                 model=model,
                 stream=stream,
@@ -1125,6 +1255,8 @@ class ResponseGenerator:
                 prompt_cache=cache,
                 draft_model=draft_model,
                 num_draft_tokens=args.num_draft_tokens,
+                draft_prompt=draft_prompt,
+                greedy_draft=(draft_model is not None),
                 input_embeddings=input_embeddings,
                 prompt_progress_callback=progress,
                 prefill_step_size=self.cli_args.prefill_step_size,
@@ -1132,6 +1264,10 @@ class ResponseGenerator:
                 kv_group_size=self.cli_args.kv_group_size,
                 quantized_kv_start=self.cli_args.quantized_kv_start,
             ):
+                n_gen_tokens += 1
+                if gen.from_draft:
+                    n_draft_accepted += 1
+                last_gen_tps = gen.generation_tps
                 text, finish_reason = _apply_stop_words(
                     stop_reader, gen.text, finish_reason=gen.finish_reason
                 )
@@ -1159,6 +1295,37 @@ class ResponseGenerator:
                     break
 
             rqueue.put(None)
+
+            # Align cache_key with actual tokens stored in model_cache (in speculative
+            # decoding, the final bonus/EOS token is not always ingested into KV).
+            n_model_layers = len(model.layers)
+            model_offset = next(
+                (
+                    c.offset
+                    for c in cache[:n_model_layers]
+                    if hasattr(c, "offset") and isinstance(c.offset, int)
+                ),
+                None,
+            )
+            if model_offset is not None and model_offset < len(cache_key):
+                cache_key = cache_key[:model_offset]
+
+            if draft_model is not None and n_gen_tokens > 0:
+                acc_pct = 100.0 * n_draft_accepted / n_gen_tokens
+                d_off = next(
+                    (
+                        c.offset
+                        for c in cache[n_model_layers:]
+                        if hasattr(c, "offset") and isinstance(c.offset, int)
+                    ),
+                    0,
+                )
+                logging.info(
+                    f"Speculative decode: {n_gen_tokens} toks @ {last_gen_tps:.1f} tok/s "
+                    f"(draft accepted {n_draft_accepted}/{n_gen_tokens} = {acc_pct:.1f}%, "
+                    f"cached {ctx.prompt_cache_count}/{len(prompt)}, "
+                    f"model_kv={model_offset}, draft_kv={d_off})"
+                )
 
             # Save the KV cache again
             self.prompt_cache.insert_cache(
@@ -1900,10 +2067,19 @@ def _run_http_server(
         "it only implements basic security checks."
     )
     logging.info(f"Starting httpd at {host} on port {port}...")
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        httpd.shutdown()
+        logging.info("Shutting down mlx_lm.server...")
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        httpd.server_close()
         response_generator.stop_and_join()
 
 
@@ -1915,7 +2091,11 @@ def run(
     handler_class=APIHandler,
 ):
     group = mx.distributed.init()
-    prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
+    prompt_cache_bytes = model_provider.cli_args.prompt_cache_bytes
+    prompt_cache = LRUPromptCache(
+        model_provider.cli_args.prompt_cache_size,
+        max_bytes=prompt_cache_bytes if prompt_cache_bytes is not None else (1 << 63),
+    )
     response_generator = ResponseGenerator(model_provider, prompt_cache)
     if group.rank() == 0:
         _run_http_server(host, port, response_generator)
@@ -1964,6 +2144,13 @@ def main():
         type=int,
         help="Number of tokens to draft when using speculative decoding.",
         default=3,
+    )
+    parser.add_argument(
+        "--draft-max-kv",
+        type=int,
+        default=0,
+        help="Cap the draft model's KV cache length (0 = unlimited). "
+        "Keeps long-context speculative drafting fast while target KV stays full lossless FP16.",
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -2074,6 +2261,11 @@ def main():
         default=DEFAULT_QUANTIZED_KV_START,
         help="Token position to start KV cache quantization "
         f"(default: {DEFAULT_QUANTIZED_KV_START})",
+    )
+    parser.add_argument(
+        "--no-batching",
+        action="store_true",
+        help="Disable BatchGenerator and serve requests sequentially with full-precision KV cache.",
     )
     parser.add_argument(
         "--pipeline",

@@ -508,6 +508,8 @@ def speculative_generate_step(
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+    draft_prompt: Optional[mx.array] = None,
+    greedy_draft: bool = False,
 ) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -550,10 +552,20 @@ def speculative_generate_step(
         model_cache = prompt_cache[: len(model.layers)]
         draft_cache = prompt_cache[len(model.layers) :]
 
-    if not can_trim_prompt_cache(model_cache):
-        types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+    rollback_caches = [
+        c
+        for c in (model_cache + draft_cache)
+        if not c.is_trimmable() and hasattr(c, "enable_rollback")
+    ]
+    unsupported = {
+        type(c).__name__
+        for c in (model_cache + draft_cache)
+        if not c.is_trimmable() and not hasattr(c, "enable_rollback")
+    }
+    if unsupported:
         raise ValueError(
-            f"Speculative decoding requires a trimmable prompt cache " f"(got {types})."
+            f"Speculative decoding requires a trimmable or rollbackable prompt cache "
+            f"(got {unsupported})."
         )
 
     sampler = sampler or greedy_sampler
@@ -614,19 +626,34 @@ def speculative_generate_step(
             return mx.array([], mx.uint32)
         ys = []
         for _ in range(num_draft):
-            y, _ = _step(draft_model, draft_cache, y)
+            if greedy_draft and not logits_processors:
+                logits = draft_model(y[None], cache=draft_cache)[:, -1, :]
+                quantize_cache_fn(draft_cache)
+                y = mx.argmax(logits, axis=-1)
+            else:
+                y, _ = _step(draft_model, draft_cache, y)
             mx.async_eval(y)
             ys.append(y)
         return mx.concatenate(ys)
 
     with mx.stream(stream):
-        draft_y = _prefill(draft_model, draft_cache, y)
+        draft_y = _prefill(
+            draft_model,
+            draft_cache,
+            y if draft_prompt is None else draft_prompt.astype(mx.uint32),
+        )
         y = _prefill(model, model_cache, y)
+
+        # Enable bounded state snapshots on recurrent/linear caches (e.g. ArraysCache)
+        # only during speculative decode (not during prefill).
+        for c in rollback_caches:
+            c.enable_rollback(num_draft_tokens + 2)
 
         ntoks = 0
         # Set these so the finally block doesn't raise
         num_draft = 0
         n = 0
+        needs_rewind = False
         try:
             while True:
                 num_draft = min(max_tokens - ntoks, num_draft_tokens)
@@ -637,6 +664,7 @@ def speculative_generate_step(
                     ]
                 y = mx.concatenate([y, draft_tokens])
                 tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
+                needs_rewind = True
                 mx.eval(tokens, draft_tokens)
                 draft_tokens = draft_tokens.tolist()
                 tokens = tokens.tolist()
@@ -671,8 +699,18 @@ def speculative_generate_step(
                 if prev_tokens is not None and num_draft > 0:
                     prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
                 _rewind_cache(num_draft, n)
+                needs_rewind = False
         finally:
-            _rewind_cache(num_draft, n)
+            if needs_rewind:
+                _rewind_cache(num_draft, n)
+                # When all draft tokens were accepted, draft_tokens[-1] was
+                # ingested into model_cache but not draft_cache. Trim 1 extra
+                # token from model_cache on exit so both caches end on the
+                # exact same token for LRUPromptCache reuse.
+                if num_draft > 0 and n == num_draft:
+                    trim_prompt_cache(model_cache, 1)
+            for c in rollback_caches:
+                c.enable_rollback(0)
 
 
 def stream_generate(
@@ -727,6 +765,8 @@ def stream_generate(
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
+        kwargs.pop("draft_prompt", None)
+        kwargs.pop("greedy_draft", None)
         token_generator = generate_step(prompt, model, stream, **kwargs)
         # from_draft always false for non-speculative generation
         token_generator = (
@@ -735,6 +775,10 @@ def stream_generate(
     else:
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
+        if kwargs.get("draft_prompt") is not None and not isinstance(
+            kwargs["draft_prompt"], mx.array
+        ):
+            kwargs["draft_prompt"] = mx.array(kwargs["draft_prompt"])
         if kwargs.pop("input_embeddings", None) is not None:
             raise ValueError("Speculative decoding does not support input embeddings.")
         token_generator = speculative_generate_step(
@@ -742,30 +786,33 @@ def stream_generate(
         )
     with wired_limit(model, [stream]):
         tic = time.perf_counter()
-        for n, (token, logprobs, from_draft) in enumerate(token_generator):
-            if n == 0:
-                prompt_time = time.perf_counter() - tic
-                prompt_tps = prompt.size / prompt_time
-                tic = time.perf_counter()
-            if token in tokenizer.eos_token_ids:
-                break
+        try:
+            for n, (token, logprobs, from_draft) in enumerate(token_generator):
+                if n == 0:
+                    prompt_time = time.perf_counter() - tic
+                    prompt_tps = prompt.size / prompt_time
+                    tic = time.perf_counter()
+                if token in tokenizer.eos_token_ids:
+                    break
 
-            detokenizer.add_token(token)
-            if (n + 1) == max_tokens:
-                break
+                detokenizer.add_token(token)
+                if (n + 1) == max_tokens:
+                    break
 
-            yield GenerationResponse(
-                text=detokenizer.last_segment,
-                token=token,
-                logprobs=logprobs,
-                from_draft=from_draft,
-                prompt_tokens=prompt.size,
-                prompt_tps=prompt_tps,
-                generation_tokens=n + 1,
-                generation_tps=(n + 1) / (time.perf_counter() - tic),
-                peak_memory=mx.get_peak_memory() / 1e9,
-                finish_reason=None,
-            )
+                yield GenerationResponse(
+                    text=detokenizer.last_segment,
+                    token=token,
+                    logprobs=logprobs,
+                    from_draft=from_draft,
+                    prompt_tokens=prompt.size,
+                    prompt_tps=prompt_tps,
+                    generation_tokens=n + 1,
+                    generation_tps=(n + 1) / (time.perf_counter() - tic),
+                    peak_memory=mx.get_peak_memory() / 1e9,
+                    finish_reason=None,
+                )
+        finally:
+            token_generator.close()
 
         detokenizer.finalize()
         yield GenerationResponse(
@@ -1123,19 +1170,30 @@ class TextStateMachine:
 
     @classmethod
     def from_tokenizer(
-        cls, tokenizer: TokenizerWrapper, *, tool_calls: bool = True
+        cls,
+        tokenizer: TokenizerWrapper,
+        *,
+        tool_calls: bool = True,
+        thinking: bool = True,
+        allow_think_start: bool = True,
     ) -> "TextStateMachine":
         """A TextStateMachine with the markers of a tokenizer.
 
         With ``tool_calls=False``, ``tool_call_start`` does not start a tool
         call, but the transitions of a response format still can.
+        With ``thinking=False``, ``think_start`` is treated as ordinary text
+        so literal mentions of ``<think>`` are not swallowed into reasoning.
+        With ``allow_think_start=False`` (when already starting in ``reasoning``),
+        ``</think>`` exits to ``normal`` and literal ``<think>`` later in the
+        answer will not re-enter ``reasoning``.
         """
         transitions = {}
 
-        if tokenizer.has_thinking:
-            transitions.setdefault("normal", []).append(
-                (tokenizer.think_start, "reasoning")
-            )
+        if thinking and tokenizer.has_thinking:
+            if allow_think_start:
+                transitions.setdefault("normal", []).append(
+                    (tokenizer.think_start, "reasoning")
+                )
             transitions["reasoning"] = [(tokenizer.think_end, "normal")]
 
         if tokenizer.has_tool_calling:
@@ -1147,7 +1205,7 @@ class TextStateMachine:
                 transitions.setdefault("normal", []).append(
                     (tokenizer.tool_call_start, "tool")
                 )
-            if tool_calls and tokenizer.has_thinking:
+            if tool_calls and thinking and tokenizer.has_thinking:
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
             # Back to the state the tool call started in.
             transitions["tool"] = (

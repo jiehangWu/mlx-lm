@@ -598,6 +598,35 @@ class ArraysCache(_BaseCache):
         self.cache = [None] * size
         self.left_padding = mx.array(left_padding) if left_padding else None
         self.lengths = None
+        self._rollback_limit = 0
+        self._snapshots: deque = deque()
+
+    def enable_rollback(self, max_steps: int) -> None:
+        self._rollback_limit = max(0, max_steps)
+        if self._rollback_limit == 0:
+            self._snapshots.clear()
+            self.cache = [
+                mx.contiguous(c) if c is not None else None for c in self.cache
+            ]
+
+    def record_snapshot(self, state_items) -> None:
+        if self._rollback_limit > 0:
+            self._snapshots.append(tuple(state_items))
+            while len(self._snapshots) > self._rollback_limit + 1:
+                self._snapshots.popleft()
+
+    def is_trimmable(self):
+        return self._rollback_limit > 0
+
+    def trim(self, n):
+        if n <= 0 or not self._snapshots:
+            return 0
+        max_trim = len(self._snapshots) - 1
+        actual = min(n, max_trim)
+        for _ in range(actual):
+            self._snapshots.pop()
+        self.cache = list(self._snapshots[-1])
+        return actual
 
     @property
     def batch_size(self):

@@ -114,6 +114,7 @@ class GatedDeltaNet(nn.Module):
         state = cache[1] if cache else None
         q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
 
+        record_rollback = cache is not None and cache.is_trimmable()
         out, state = gated_delta_update(
             q,
             k,
@@ -125,10 +126,24 @@ class GatedDeltaNet(nn.Module):
             state,
             mask,
             use_kernel=not self.training,
+            return_all_states=(record_rollback and S > 1),
         )
 
         if cache is not None:
-            cache[1] = state
+            if record_rollback:
+                if S > 1:
+                    n_keep = self.conv_kernel_size - 1
+                    for t in range(S):
+                        conv_t = mx.contiguous(
+                            conv_input[:, t + 1 : t + 1 + n_keep, :]
+                        )
+                        cache.record_snapshot((conv_t, state[t]))
+                    cache[1] = state[-1]
+                else:
+                    cache[1] = state
+                    cache.record_snapshot((cache[0], state))
+            else:
+                cache[1] = state
             cache.advance(S)
 
         out = self.norm(out, z)

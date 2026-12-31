@@ -1,5 +1,9 @@
 ## MLX LM 
 
+> **Fork Note:** This fork adds Apple Silicon local agent-serving optimizations on top of upstream `ml-explore/mlx-lm`, including **rollbackable `ArraysCache` + `return_all_states` Gated DeltaNet Metal kernels** (enabling **2.03×** speculative decoding on hybrid `Qwen3.5` models), **bounded draft KV (`--draft-max-kv`) + greedy drafting** (**+67.7%** avg decode on `Qwen3-4B`), **1-token speculative cache sync fixes**, **hybrid segment checkpointing** (`97%+` multi-turn/compaction cache hits), **literal `<think>` text safeguards**, and **graceful Metal cache cleanup** on shutdown.
+>
+> See **[SERVING_OPTIMIZATIONS.md](SERVING_OPTIMIZATIONS.md)** for full details, architecture notes, benchmarks, and usage flags.
+
 MLX LM is a Python package for generating text and fine-tuning large language
 models on Apple silicon with MLX.
 

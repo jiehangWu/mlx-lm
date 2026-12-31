@@ -21,7 +21,9 @@ __all__ = [
 _ENABLE_GDN_PACKED = os.environ.get("MLX_GDN_PACKED", "1") != "0"
 
 
-def _make_gated_delta_kernel(has_mask=False, vectorized=False):
+def _make_gated_delta_kernel(
+    has_mask=False, vectorized=False, return_all_states=False
+):
     if not mx.metal.is_available():
         return None
     mask_source = "mask[b_idx * T + t]" if has_mask else "true"
@@ -37,6 +39,24 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
         g_setup = "auto g_ = g + b_idx * T * Hv;"
         g_access = "g_[hv_idx]"
         g_advance = "g_ += Hv;"
+
+    if return_all_states:
+        per_step_write = """
+          auto o_state_t = state_out + (((size_t)t * BHv + n) * Dv + dv_idx) * Dk;
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * dk_idx + i;
+            o_state_t[s_idx] = static_cast<StT>(state[i]);
+          }
+        """
+        final_write = ""
+    else:
+        per_step_write = ""
+        final_write = """
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          o_state[s_idx] = static_cast<StT>(state[i]);
+        }
+        """
 
     source = f"""
         auto n = thread_position_in_grid.z;
@@ -56,7 +76,7 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
         auto dk_idx = thread_position_in_threadgroup.x;
         auto dv_idx = thread_position_in_grid.y;
 
-        // state_in, state_out: [B, Hv, Dv, Dk]
+        // state_in, state_out: [B, Hv, Dv, Dk] (or [T, B, Hv, Dv, Dk])
         auto i_state = state_in + (n * Dv + dv_idx) * Dk;
         auto o_state = state_out + (n * Dv + dv_idx) * Dk;
 
@@ -95,6 +115,7 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
           }} else {{
             y[dv_idx] = static_cast<InT>(0);
           }}
+          {per_step_write}
           // Increment data pointers to next time step
           q_ += Hk * Dk;
           k_ += Hk * Dk;
@@ -103,10 +124,7 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
           {g_advance}
           beta_ += Hv;
         }}
-        for (int i = 0; i < n_per_t; ++i) {{
-          auto s_idx = n_per_t * dk_idx + i;
-          o_state[s_idx] = static_cast<StT>(state[i]);
-        }}
+        {final_write}
     """
     inputs = ["q", "k", "v", "g", "beta", "state_in", "T"]
     if has_mask:
@@ -117,6 +135,8 @@ def _make_gated_delta_kernel(has_mask=False, vectorized=False):
         suffix += "_vec"
     if has_mask:
         suffix += "_mask"
+    if return_all_states:
+        suffix += "_all"
 
     return mx.fast.metal_kernel(
         name=f"gated_delta_step{suffix}",
@@ -221,7 +241,7 @@ def _make_gated_delta_kernel_xtree():
     )
 
 
-def _make_gated_delta_packed_kernel():
+def _make_gated_delta_packed_kernel(return_all_states=False):
     """Make the scalar-gate Dk=128 prefill specialization.
 
     The generic kernel assigns one 32-lane SIMD-group to each value row. For
@@ -245,7 +265,23 @@ def _make_gated_delta_packed_kernel():
     if not mx.metal.is_available():
         return None
 
-    source = r"""
+    if return_all_states:
+        per_step_write = """
+          auto o_state_t = state_out + (((size_t)t * BHv + n) * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
+          for (int i = 0; i < values_per_lane; ++i) {
+            o_state_t[i] = static_cast<StT>(state[i]);
+          }
+        """
+        final_write = ""
+    else:
+        per_step_write = ""
+        final_write = """
+        for (int i = 0; i < values_per_lane; ++i) {
+          o_state[i] = static_cast<StT>(state[i]);
+        }
+        """
+
+    source = f"""
         constexpr int lanes_per_row = 4;
         constexpr int rows_per_simdgroup = 32 / lanes_per_row;
         constexpr int values_per_lane = Dk / lanes_per_row;
@@ -270,34 +306,34 @@ def _make_gated_delta_packed_kernel():
         auto v_ = v + (b_idx * T * Hv + hv_idx) * Dv;
         y += (b_idx * T * Hv + hv_idx) * Dv;
 
-        // state_in, state_out: [B, Hv, Dv, Dk]
+        // state_in, state_out: [B, Hv, Dv, Dk] (or [T, B, Hv, Dv, Dk])
         auto i_state = state_in + (n * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
         auto o_state = state_out + (n * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
 
         float state[values_per_lane];
-        for (int i = 0; i < values_per_lane; ++i) {
+        for (int i = 0; i < values_per_lane; ++i) {{
           state[i] = static_cast<float>(i_state[i]);
-        }
+        }}
 
         // g, beta: [B, T, Hv]
         auto g_ = g + b_idx * T * Hv;
         auto beta_ = beta + b_idx * T * Hv;
 
-        for (int t = 0; t < T; ++t) {
+        for (int t = 0; t < T; ++t) {{
           float gt = static_cast<float>(g_[hv_idx]);
 
           // Partials mirror the generic kernel: each 4-element chain is one
           // original lane's sequential accumulation.
           float part[partials_per_lane];
-          for (int pb = 0; pb < partials_per_lane; ++pb) {
+          for (int pb = 0; pb < partials_per_lane; ++pb) {{
             float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 4; ++i) {{
               int e = pb * 4 + i;
               state[e] = state[e] * gt;
               acc += state[e] * static_cast<float>(k_[e]);
-            }
+            }}
             part[pb] = acc;
-          }
+          }}
           // Butterfly levels xor 1,2,4 stay inside this lane (commutative
           // pairwise tree); levels xor 8,16 become the row-group shuffles.
           float kv_mem =
@@ -310,38 +346,37 @@ def _make_gated_delta_packed_kernel():
               (static_cast<float>(v_[dv_idx]) - kv_mem) *
               static_cast<float>(beta_[hv_idx]);
 
-          for (int pb = 0; pb < partials_per_lane; ++pb) {
+          for (int pb = 0; pb < partials_per_lane; ++pb) {{
             float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 4; ++i) {{
               int e = pb * 4 + i;
               state[e] = state[e] + static_cast<float>(k_[e]) * delta;
               acc += state[e] * static_cast<float>(q_[e]);
-            }
+            }}
             part[pb] = acc;
-          }
+          }}
           float out =
               ((part[0] + part[1]) + (part[2] + part[3])) +
               ((part[4] + part[5]) + (part[6] + part[7]));
           out += simd_shuffle_xor(out, 1);
           out += simd_shuffle_xor(out, 2);
-          if (lane_in_row == 0) {
+          if (lane_in_row == 0) {{
             y[dv_idx] = static_cast<InT>(out);
-          }
-
+          }}
+          {per_step_write}
           q_ += Hk * Dk;
           k_ += Hk * Dk;
           v_ += Hv * Dv;
           y += Hv * Dv;
           g_ += Hv;
           beta_ += Hv;
-        }
-
-        for (int i = 0; i < values_per_lane; ++i) {
-          o_state[i] = static_cast<StT>(state[i]);
-        }
+        }}
+        {final_write}
     """
     return mx.fast.metal_kernel(
-        name="gated_delta_step_packed_btree",
+        name="gated_delta_step_packed_btree_all"
+        if return_all_states
+        else "gated_delta_step_packed_btree",
         input_names=["q", "k", "v", "g", "beta", "state_in", "T"],
         output_names=["y", "state_out"],
         source=source,
@@ -354,8 +389,21 @@ _gated_delta_kernel_vec = _make_gated_delta_kernel(has_mask=False, vectorized=Tr
 _gated_delta_kernel_vec_masked = _make_gated_delta_kernel(
     has_mask=True, vectorized=True
 )
+_gated_delta_kernel_all = _make_gated_delta_kernel(
+    has_mask=False, vectorized=False, return_all_states=True
+)
+_gated_delta_kernel_masked_all = _make_gated_delta_kernel(
+    has_mask=True, vectorized=False, return_all_states=True
+)
+_gated_delta_kernel_vec_all = _make_gated_delta_kernel(
+    has_mask=False, vectorized=True, return_all_states=True
+)
+_gated_delta_kernel_vec_masked_all = _make_gated_delta_kernel(
+    has_mask=True, vectorized=True, return_all_states=True
+)
 _gated_delta_kernel_xtree = _make_gated_delta_kernel_xtree()
-_gated_delta_kernel_packed = _make_gated_delta_packed_kernel()
+_gated_delta_kernel_packed = _make_gated_delta_packed_kernel(return_all_states=False)
+_gated_delta_kernel_packed_all = _make_gated_delta_packed_kernel(return_all_states=True)
 
 
 def _gated_delta_kernel_impl(
@@ -368,6 +416,7 @@ def _gated_delta_kernel_impl(
     mask: Optional[mx.array] = None,
     *,
     allow_packed: bool,
+    return_all_states: bool = False,
 ) -> Tuple[mx.array, mx.array]:
     B, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
@@ -388,40 +437,65 @@ def _gated_delta_kernel_impl(
     )
 
     if packed_eligible and allow_packed and _ENABLE_GDN_PACKED:
-        kernel = _gated_delta_kernel_packed
+        kernel = (
+            _gated_delta_kernel_packed_all
+            if return_all_states
+            else _gated_delta_kernel_packed
+        )
         inputs = [q, k, v, g, beta, state, T]
         grid = (32, Dv // 8, B * Hv)
         threadgroup = (32, 2, 1)
     elif g.ndim == 4:
-        kernel = _gated_delta_kernel_vec
+        kernel = (
+            _gated_delta_kernel_vec_all
+            if return_all_states
+            else _gated_delta_kernel_vec
+        )
         inputs = [q, k, v, g, beta, state, T]
         if mask is not None:
-            kernel = _gated_delta_kernel_vec_masked
+            kernel = (
+                _gated_delta_kernel_vec_masked_all
+                if return_all_states
+                else _gated_delta_kernel_vec_masked
+            )
             inputs.append(mask)
         grid = (32, Dv, B * Hv)
         threadgroup = (32, 4, 1)
     else:
-        kernel = _gated_delta_kernel
+        kernel = (
+            _gated_delta_kernel_all if return_all_states else _gated_delta_kernel
+        )
         inputs = [q, k, v, g, beta, state, T]
         if mask is not None:
-            kernel = _gated_delta_kernel_masked
+            kernel = (
+                _gated_delta_kernel_masked_all
+                if return_all_states
+                else _gated_delta_kernel_masked
+            )
             inputs.append(mask)
         grid = (32, Dv, B * Hv)
         threadgroup = (32, 4, 1)
 
+    template = [
+        ("InT", input_type),
+        ("StT", state_type),
+        ("Dk", Dk),
+        ("Dv", Dv),
+        ("Hk", Hk),
+        ("Hv", Hv),
+    ]
+    if return_all_states:
+        template.append(("BHv", B * Hv))
+        state_out_shape = (T, *state.shape)
+    else:
+        state_out_shape = state.shape
+
     return kernel(
         inputs=inputs,
-        template=[
-            ("InT", input_type),
-            ("StT", state_type),
-            ("Dk", Dk),
-            ("Dv", Dv),
-            ("Hk", Hk),
-            ("Hv", Hv),
-        ],
+        template=template,
         grid=grid,
         threadgroup=threadgroup,
-        output_shapes=[(B, T, Hv, Dv), state.shape],
+        output_shapes=[(B, T, Hv, Dv), state_out_shape],
         output_dtypes=[input_type, state_type],
     )
 
@@ -482,5 +556,17 @@ def gated_delta_kernel(
     beta: mx.array,
     state: mx.array,
     mask: Optional[mx.array] = None,
+    *,
+    return_all_states: bool = False,
 ) -> Tuple[mx.array, mx.array]:
-    return _gated_delta_kernel_impl(q, k, v, g, beta, state, mask, allow_packed=True)
+    return _gated_delta_kernel_impl(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        mask,
+        allow_packed=True,
+        return_all_states=return_all_states,
+    )

@@ -105,6 +105,8 @@ def gated_delta_ops(
     beta: mx.array,
     state: Optional[mx.array] = None,
     mask: Optional[mx.array] = None,
+    *,
+    return_all_states: bool = False,
 ) -> Tuple[mx.array, mx.array]:
     """
     Ops-based reference implementation for prompt prefill (sequential loop).
@@ -118,7 +120,7 @@ def gated_delta_ops(
       - state: [B, Hv, Dv, Dk]
     Returns:
       - y: [B, T, Hv, Dv]
-      - state: [B, Hv, Dv, Dk]
+      - state: [B, Hv, Dv, Dk] (or [T, B, Hv, Dv, Dk] if return_all_states=True)
     """
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
@@ -130,6 +132,7 @@ def gated_delta_ops(
         k = mx.repeat(k, repeat_factor, -2)
 
     ys = []
+    states = []
     for t in range(T):
         y, state = _gated_delta_step_ops(
             q[:, t],
@@ -141,8 +144,10 @@ def gated_delta_ops(
             None if mask is None else mask[:, t],
         )
         ys.append(y)
+        if return_all_states:
+            states.append(state)
     y = mx.stack(ys, axis=1)
-    return y, state
+    return y, (mx.stack(states, axis=0) if return_all_states else state)
 
 
 def gated_delta_update(
@@ -159,6 +164,7 @@ def gated_delta_update(
     use_kernel: bool = True,
     lower_bound: float | None = None,
     allow_neg_eigval: bool = False,
+    return_all_states: bool = False,
 ) -> Tuple[mx.array, mx.array]:
     """Gated delta rule recurrence.
 
@@ -186,8 +192,12 @@ def gated_delta_update(
         or k.shape[-1] < 32
         or k.shape[-1] % 32 != 0
     ):
-        return gated_delta_ops(q, k, v, g, beta, state, mask)
-    return gated_delta_kernel(q, k, v, g, beta, state, mask)
+        return gated_delta_ops(
+            q, k, v, g, beta, state, mask, return_all_states=return_all_states
+        )
+    return gated_delta_kernel(
+        q, k, v, g, beta, state, mask, return_all_states=return_all_states
+    )
 
 
 @mx.compile
